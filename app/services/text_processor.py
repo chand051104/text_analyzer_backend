@@ -1,10 +1,12 @@
 import re
 from collections import Counter
-from typing import Dict, List
+from typing import Dict, List, Optional
 from sqlalchemy.orm import Session
+from sqlalchemy import func, desc
 
 from app.models.word_frequency import WordFrequency, ParagraphWordFrequency
-from app.models.submission import Paragraph
+from app.models.submission import Paragraph, Submission
+from app.schemas.word_frequency import UserWordStats
 
 
 class TextProcessor:
@@ -13,29 +15,18 @@ class TextProcessor:
     @staticmethod
     def clean_text(text: str) -> str:
         """Clean and normalize text for processing."""
-        # Convert to lowercase
         text = text.lower()
-        
-        # Remove special characters but keep spaces and hyphens
         text = re.sub(r'[^a-z0-9\s\-]', '', text)
-        
-        # Replace multiple spaces with single space
         text = re.sub(r'\s+', ' ', text)
-        
-        # Strip leading/trailing whitespace
         text = text.strip()
-        
         return text
     
     @staticmethod
     def extract_words(text: str) -> List[str]:
         """Extract words from cleaned text."""
         cleaned_text = TextProcessor.clean_text(text)
-        
-        # Split on whitespace and filter out empty strings
         words = [word for word in cleaned_text.split() if word and len(word) > 1]
         
-        # Remove common stop words (basic set)
         stop_words = {
             'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for',
             'of', 'with', 'by', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
@@ -45,9 +36,7 @@ class TextProcessor:
             'them', 'my', 'your', 'his', 'her', 'its', 'our', 'their'
         }
         
-        # Filter out stop words
         words = [word for word in words if word not in stop_words]
-        
         return words
     
     @staticmethod
@@ -61,7 +50,6 @@ class TextProcessor:
         words = TextProcessor.extract_words(paragraph_content)
         word_frequencies = TextProcessor.count_words(words)
         word_count = len(words)
-        
         return words, word_frequencies, word_count
     
     @staticmethod
@@ -74,7 +62,6 @@ class TextProcessor:
         """Update user's global word frequencies and paragraph-specific frequencies."""
         
         for word, frequency in word_frequencies.items():
-            # Get or create user word frequency record
             user_word_freq = db.query(WordFrequency).filter(
                 WordFrequency.user_id == user_id,
                 WordFrequency.word == word
@@ -87,11 +74,10 @@ class TextProcessor:
                     frequency=frequency
                 )
                 db.add(user_word_freq)
-                db.flush()  # Get the ID
+                db.flush()
             else:
                 user_word_freq.frequency += frequency
             
-            # Create paragraph word frequency record
             paragraph_word_freq = ParagraphWordFrequency(
                 word_frequency_id=user_word_freq.id,
                 paragraph_id=paragraph_id,
@@ -110,7 +96,6 @@ class TextProcessor:
     ) -> List[tuple]:
         """Get top paragraphs where a word occurs most frequently for a user."""
         
-        # Query to get paragraphs with word frequencies, ordered by frequency
         results = db.query(
             Paragraph.id,
             Paragraph.submission_id,
@@ -118,11 +103,14 @@ class TextProcessor:
             Paragraph.word_count,
             Paragraph.created_at,
             ParagraphWordFrequency.frequency,
-            WordFrequency.word
+            WordFrequency.word,
+            Submission.title.label('submission_title')  # Added this
         ).join(
             ParagraphWordFrequency, Paragraph.id == ParagraphWordFrequency.paragraph_id
         ).join(
             WordFrequency, ParagraphWordFrequency.word_frequency_id == WordFrequency.id
+        ).join(
+            Submission, Paragraph.submission_id == Submission.id  # Added this join
         ).filter(
             WordFrequency.user_id == user_id,
             WordFrequency.word == word.lower()
@@ -132,3 +120,73 @@ class TextProcessor:
         ).limit(limit).all()
         
         return results
+    
+    @staticmethod
+    def get_user_word_statistics(db: Session, user_id: int, top_n: int = 20) -> UserWordStats:
+        """Get word statistics for a user."""
+        
+        # Get total unique words count
+        unique_words_count = db.query(WordFrequency).filter(
+            WordFrequency.user_id == user_id
+        ).count()
+        
+        # Get total word count across all submissions
+        total_word_count_result = db.query(
+            func.sum(WordFrequency.frequency).label('total_count')
+        ).filter(
+            WordFrequency.user_id == user_id
+        ).first()
+        
+        total_word_count = total_word_count_result.total_count or 0
+        
+        # Get top words
+        top_words = db.query(WordFrequency).filter(
+            WordFrequency.user_id == user_id
+        ).order_by(
+            desc(WordFrequency.frequency)
+        ).limit(top_n).all()
+        
+        return UserWordStats(
+            total_unique_words=unique_words_count,
+            total_word_count=total_word_count,
+            top_words=top_words
+        )
+    
+    @staticmethod
+    def get_user_words_paginated(
+        db: Session,
+        user_id: int,
+        search: Optional[str] = None,
+        min_frequency: int = 1,
+        page: int = 1,
+        size: int = 20
+    ) -> dict:
+        """Get user's words with filtering and pagination."""
+        
+        query = db.query(WordFrequency).filter(
+            WordFrequency.user_id == user_id,
+            WordFrequency.frequency >= min_frequency
+        )
+        
+        # Apply search filter if provided
+        if search:
+            search_term = f"%{search.lower()}%"
+            query = query.filter(WordFrequency.word.like(search_term))
+        
+        # Apply pagination
+        skip = (page - 1) * size
+        words = query.order_by(
+            desc(WordFrequency.frequency),
+            WordFrequency.word
+        ).offset(skip).limit(size).all()
+        
+        # Get total count for pagination info
+        total = query.count()
+        
+        return {
+            "words": [{"word": w.word, "frequency": w.frequency} for w in words],
+            "total": total,
+            "page": page,
+            "size": size,
+            "pages": (total + size - 1) // size
+        }
