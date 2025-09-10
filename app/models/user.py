@@ -18,6 +18,16 @@ class User(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     
-    # Relationship with submissions
-    submissions = relationship("Submission", back_populates="user", cascade="all, delete-orphan")
-    word_frequencies = relationship("WordFrequency", back_populates="user", cascade="all, delete-orphan")
+    # Relationships with proper cascade
+    submissions = relationship(
+        "Submission", 
+        back_populates="user", 
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )
+    word_frequencies = relationship(
+        "WordFrequency", 
+        back_populates="user", 
+        cascade="all, delete-orphan",
+        passive_deletes=True
+    )
